@@ -23,12 +23,22 @@ chips directly.
 - WP3 PSG: done. `src/psg/sn76489.c`: the documented SN76489 (Sega's noise taps, 2 dB steps),
   rendered at the YM2612's rate with band-limited steps (integer only). 46 unit checks
   (frequencies, attenuation, protocol, noise); against the oracle's PSG-only audio of 100 s of
-  NHL '94 from power on (`game_psg.sndtrace`): loudness within 1 dB in 99% of 50 ms windows,
-  spectrum within 3 dB in 99.8%, the whole trace's spectrum within 0.72 dB band by band.
+  NHL '94 from power on (`game_psg.sndtrace`): loudness within 1 dB in all 866 windows of 50 ms
+  with sound, spectrum within 3 dB (mean 0.35 dB), the whole trace within 0.68 dB band by band.
+- WP4 FM and mixer: done. `src/fm/`: the YM2612 behind `mdrt/fm.h`, Nuked-OPN2 (vendored,
+  LGPL-2.1) by default or ymfm (vendored, BSD-3, C++) with `make FM_CORE=ymfm`, both at the same
+  level. `src/mix/`: FM + PSG at the oracle's balance and loudness, a 10 Hz DC blocker, a
+  polyphase resampler to any rate (20 kHz low-pass; integer only). Unit checks: ports reach the
+  core (a voice on each part, panned, at its pitch), the DAC, reset; the resampler's pitch,
+  level, pass band and stop band (-75 dB at 26 kHz). Against the oracle (`game*.sndtrace`, the
+  title song and play): FM alone within 1 dB loudness in 1299 / 1305 windows (the oracle's MAME
+  core; 1304 / 1305 against the oracle on Nuked-OPN2 too), the full mix within 1 dB in 1614 /
+  1621 at the same level (gain 0.9998), peak 25303, nothing clipped.
 - WP5 pads and save RAM: done. The game's pad port reads replay exactly (3600 / 3600 over 900
   frames of random input on both pads); 6-button sequence and save RAM checked by hand.
 
-`make check` (GCC, sanitizers); `CC=clang make MODE=release check` for Clang. Vectors come from
+`make check` (GCC, sanitizers); `CC=clang make MODE=release check` for Clang; `make FM_CORE=ymfm
+check` for the other FM core. Vectors come from
 `$MDRT_VECTORS` (default `../nhl95/out/vectors`, recorded with
 `../nhl95/tools/oracle/vdptrace.py`, `padtrace.py` and `sndtrace.py`; the test ROM with `tests/rom/build.sh`, which uses the vasm
 built in `../nhl95/ref/`).
