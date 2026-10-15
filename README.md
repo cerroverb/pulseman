@@ -11,4 +11,5 @@ chips directly.
 
 ## Status
 
-Planning. Nothing builds yet.
+WP0: `make check` builds the (empty) library and the test harness, warning-clean with
+GCC and Clang. `CC=clang make MODE=release check` for the Clang build.
