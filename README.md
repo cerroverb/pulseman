@@ -11,6 +11,7 @@ chips directly.
 
 Documents: `docs/API.md` (using the runtime from a client), `docs/VECTORS.md` (the test vectors
 and their formats), `docs/HARDWARE.md` (the behaviour modelled and where each piece comes from).
+This README carries the status.
 
 ## Status
 
