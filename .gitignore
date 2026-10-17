@@ -13,3 +13,8 @@
 # ROMs
 *.gen
 *.smd
+# what a game run from here writes beside itself
+/settings.ini
+/screenshots/
+/states/
+/videos/
