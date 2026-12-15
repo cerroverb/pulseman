@@ -48,6 +48,8 @@ struct mdrt {
     int reloaded;               /* the H-interrupt counter was reloaded this frame (the last blank line) */
     int hcount;                 /* the H-interrupt counter */
     int in_hint;
+    int hint_pending;           /* the H-interrupt came and is not taken yet (register 0 or the mask held it) */
+    int hint_masked;            /* the client's 68k masks level 4 */
     mdrt_hint_fn hint;
     void *hint_user;
     int quiet;                  /* quiet handshakes to come (frames played again: mdrt_set_quiet) */
@@ -172,7 +174,7 @@ void mdrt_power_on(mdrt *m)
     m->pads.observe_user = kept.observe_user;
     m->nev = m->next = 0;
     m->nudge = m->now = 0;
-    m->reloaded = m->hcount = m->in_hint = 0;
+    m->reloaded = m->hcount = m->in_hint = m->hint_pending = 0;
     m->ndma = 0;
     memset(m->picture, 0, 320 * 240 * sizeof *m->picture);
     mdrt_vdp_beam_start(&m->lines, &m->vdp, m->picture, 320);
@@ -402,13 +404,28 @@ void mdrt_bus_write32(mdrt *m, uint32_t addr, uint32_t value)
 
 /* ---- the clock: lines drawn and H-interrupts as it passes them ------------------------------- */
 
-static void hint_now(mdrt *m)
+static void hint_take(mdrt *m)
 {
-    if (!m->hint || m->in_hint || !(mdrt_vdp_reg(&m->vdp, 0) & 0x10)) return;
+    if (!m->hint_pending || !m->hint || m->in_hint || m->hint_masked || !(mdrt_vdp_reg(&m->vdp, 0) & 0x10)) return;
+    m->hint_pending = 0;
     m->in_hint = 1;
     m->hint(m->hint_user);
     m->in_hint = 0;
     m->lines.now = m->now;
+}
+
+/* the counter ran out: the interrupt pending until taken (BlastEm FLAG2_HINT_PENDING, cleared by
+ * the acknowledgement only) */
+static void hint_now(mdrt *m)
+{
+    m->hint_pending = 1;
+    hint_take(m);
+}
+
+void mdrt_set_hint_masked(mdrt *m, int masked)
+{
+    m->hint_masked = masked != 0;
+    hint_take(m);
 }
 
 void mdrt_hint_clock(mdrt *m, uint32_t mclk)
@@ -421,6 +438,7 @@ void mdrt_hint_clock(mdrt *m, uint32_t mclk)
  * that line's start) */
 static void advance(mdrt *m, uint32_t to)
 {
+    hint_take(m);                                         /* (one register 0 has enabled since it came) */
     if (to > m->frame) to = m->frame;
     int height = mdrt_vdp_height(&m->vdp);
     for (;;) {
@@ -563,9 +581,9 @@ const char *mdrt_request_path(const mdrt *m) { return m->request_path; }
 /* ---- states -------------------------------------------------------------------------------
  * "MDRS", version u32 = 2, then sections: tag[4], size u32, bytes. In this order: CONS (PAL u8,
  * the frame's length u32, frames u64, the HV nudge u32; the clock: the position u32, the lines
- * drawn u32, the counter reloaded u8, the H-interrupt counter u32, the last line's colours (320
- * u8), then the lines drawn so far, 320 colours u16 each), VDP, PSG, FM (the chip's wrapper, its core's
- * name and the core's state), MIX, SND (the sound to come: count u32, then each at u64 (master
+ * drawn u32, the counter reloaded u8 (bit 1: an H-interrupt pending), the H-interrupt counter
+ * u32, the last line's colours (320 u8), then the lines drawn so far, 320 colours u16 each), VDP,
+ * PSG, FM (the chip's wrapper, its core's name and the core's state), MIX, SND (the sound to come: count u32, then each at u64 (master
  * clocks into this frame), kind u8, port u8, value u8), PADS, SRAM, then the client's parts in the
  * order they were added. Integers little-endian. */
 
@@ -639,7 +657,7 @@ static size_t cons_clock(const mdrt *m, uint8_t *out)
 {
     st_out o = { out, 0 };
     st_u8(&o, (uint8_t)(m->cfg.pal ? 1 : 0)); st_u32(&o, m->frame); st_u64(&o, m->frames); st_u32(&o, m->nudge);
-    st_u32(&o, m->now); st_u32(&o, (uint32_t)m->lines.drawn); st_u8(&o, (uint8_t)m->reloaded); st_u32(&o, (uint32_t)m->hcount);
+    st_u32(&o, m->now); st_u32(&o, (uint32_t)m->lines.drawn); st_u8(&o, (uint8_t)(m->reloaded | m->hint_pending << 1)); st_u32(&o, (uint32_t)m->hcount);
     return o.n;
 }
 
@@ -740,7 +758,10 @@ static int load_sections(mdrt *m, const uint8_t *data[], const size_t len[])
     m->lines.now = now;
     m->lines.drawn = (int)drawn;
     memcpy(m->lines.idx, idx, 320);
-    m->reloaded = reloaded;
+    m->lines.latched = 0;
+    m->lines.vlat_line = -1;
+    m->reloaded = reloaded & 1;
+    m->hint_pending = reloaded >> 1 & 1;
     m->hcount = (int)hcount;
     st_g16s(&c, m->picture, (size_t)drawn * 320);
     for (int i = 0; i < m->nparts; i++)

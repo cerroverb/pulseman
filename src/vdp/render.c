@@ -32,26 +32,34 @@ struct layer { uint8_t col[320], pri[320]; };
 /* bug_x: plane A's left edge next to a window on the left (0 when none). The partly shown plane A
  * column there shows the tiles of the column after it (the "window bug": the vdptest vector,
  * docs/HARDWARE.md). */
-static void scroll_plane(const mdrt_vdp *v, int line, uint32_t table, int hscroll, int plane, int width, int bug_x, struct layer *out)
+static void scroll_plane(const mdrt_vdp *v, int line, const uint32_t *table, int hscroll, const uint16_t *vscroll, int width, int bug_x, struct layer *out)
 {
     static const int cells[4] = { 32, 64, 32, 128 };      /* R16: 00 32, 01 64, 11 128 */
     int w = cells[v->s.reg[16] & 3], h = cells[(v->s.reg[16] >> 4) & 3];
-    /* R11 bit 2: vertical scroll per 2-cell column. The columns are the plane's, moved by its fine
-     * horizontal scroll: column c starts at x = (hscroll & 15) + 16 c and uses VSRAM word 2c (A) or
-     * 2c + 1 (B). A partly shown column at the left takes, in H40, the AND of VSRAM words 38 and
-     * 39 for both planes, and in H32 no vertical scroll (the vdptest vector; docs/HARDWARE.md). */
     int fine = hscroll & 15;
-    int left = (width == 320) ? (v->s.vsram[38] & v->s.vsram[39]) : 0;
     for (int x = 0; x < width; x++) {
-        int vs = v->s.vsram[plane];
-        if (v->s.reg[11] & 4) vs = x < fine ? left : v->s.vsram[(((x - fine) >> 4) * 2 + plane) % 40];
-        int py = (line + vs) & (h * 8 - 1);
+        int py = (line + vscroll[x]) & (h * 8 - 1);
         int px = (x - hscroll + (bug_x && x >= bug_x && x < bug_x + fine ? 16 : 0)) & (w * 8 - 1);
-        uint16_t e = vword(v, table + (uint32_t)(((py >> 3) * w + (px >> 3)) << 1));
+        uint16_t e = vword(v, table[x] + (uint32_t)(((py >> 3) * w + (px >> 3)) << 1));
         int c = tile_pixel(v, e, px & 7, py & 7);
         out->col[x] = (uint8_t)(c ? (((e >> 13) & 3) << 4) | c : 0);
         out->pri[x] = (uint8_t)(e >> 15);
     }
+}
+
+/* the plane A and B name tables as R2 and R4 give them */
+static uint32_t table_a(uint8_t r2) { return (uint32_t)(r2 & 0x38) << 10; }
+static uint32_t table_b(uint8_t r4) { return (uint32_t)(r4 & 7) << 13; }
+
+/* a line's horizontal scroll words for planes A and B (R11 bits 1-0: per cell (2) or line (3)) */
+static void line_hscroll(const mdrt_vdp *v, int line, int *hsa, int *hsb)
+{
+    uint32_t hs = (uint32_t)(v->s.reg[13] & 0x3F) << 10;
+    int hl = 0;
+    if ((v->s.reg[11] & 3) == 2) hl = line & ~7;
+    else if ((v->s.reg[11] & 3) == 3) hl = line;
+    *hsa = vword(v, hs + (uint32_t)(hl << 2)) & 0x3FF;
+    *hsb = vword(v, hs + (uint32_t)(hl << 2) + 2) & 0x3FF;
 }
 
 /* the window's columns on this line (R17: right / left of a 2-cell column, R18: below / above a
@@ -108,9 +116,75 @@ static void sprites(const mdrt_vdp *v, int line, int width, struct layer *out)
     }
 }
 
+/* The VDP fetches the planes' 2-cell columns during the line before they show (BlastEm vdp_h40):
+ * column 0, the one partly shown at the left, at slots 249 (A) and 253 (B), the line's start being
+ * slot 165 (the line change and the H-interrupt), then column k (1-20, shown from x = 16 (k - 1) +
+ * the plane's fine horizontal scroll) at slots 8k - 7 (A) and 8k - 3 (B). From the line's start,
+ * slot 249 comes 668 master clocks later and slot s of 0-164 780 + 16 s. Fetch i (0-41: column
+ * i / 2, plane i % 2) comes fetch_at(i) master clocks after the line's start. */
+static uint32_t fetch_at(int i)
+{
+    return i < 2 ? 668u + 64u * (unsigned)i : 780u + 16u * (unsigned)(8 * (i >> 1) - 7 + 4 * (i & 1));
+}
+
+/* the vertical scroll latches (A, B) after fetches from-41, with the state as it stands, start
+ * holding them at the line's start (BlastEm read_map_scroll). In 2-cell mode (R11 bit 2) column
+ * k's fetch latches its plane's VSRAM word (2 (k - 1), + 1 for B); column 0's plane A fetch ANDs
+ * the two latches into both in H40 and clears them in H32. Otherwise the latches stay. */
+static void fetch_latches(const mdrt_vdp *v, uint16_t (*vlat)[2], const uint16_t *start, int from)
+{
+    int h40 = mdrt_vdp_width(v) == 320;
+    for (int i = from; i < 42; i++) {
+        const uint16_t *p = i ? vlat[i - 1] : start;
+        uint16_t a = p[0], b = p[1];
+        if (v->s.reg[11] & 4) {
+            int k = i >> 1;
+            if (k == 0) {
+                if (!h40) a = b = 0;
+                else if (!(i & 1)) a = b = a & b;
+            } else if (i & 1) b = v->s.vsram[2 * (k - 1) + 1];
+            else a = v->s.vsram[2 * (k - 1)];
+        }
+        vlat[i][0] = a;
+        vlat[i][1] = b;
+    }
+}
+
+/* each pixel's vertical scroll, plane A then B: the latch its column's fetch left */
+static void pixel_vscroll(const uint16_t (*vlat)[2], const uint16_t *scroll, int width, uint16_t (*vs)[320])
+{
+    for (int p = 0; p < 2; p++) {
+        int fine = scroll[p] & 15;
+        for (int x = 0; x < width; x++) vs[p][x] = vlat[x < fine ? p : 2 * ((x - fine) / 16 + 1) + p][p];
+    }
+}
+
+/* what the VDP takes for a line before it fetches the line's tiles: each pixel's plane A and B
+ * name table (one changed during the line: mdrt_vdp_beam), the planes' horizontal scroll, A then
+ * B, and the vertical scroll latches at the line's start (BlastEm latches the horizontal scroll in
+ * the horizontal blank, slot 244, and in whole-screen mode sets the vertical latches from VSRAM
+ * words 0 and 1 at the line's start, slot 165; in 2-cell mode they keep what the previous line's
+ * last column left, carry, or VSRAM words 38 and 39 when that is not known); then the latches after
+ * each column fetch (vlat) and each pixel's vertical scroll (vs) with the state as it stands */
+static void line_latch(const mdrt_vdp *v, int line, uint32_t (*tab)[320], uint16_t *scroll, const uint16_t *carry,
+                       uint16_t (*vlat)[2], uint16_t (*vs)[320])
+{
+    for (int x = 0; x < 320; x++) { tab[0][x] = table_a(v->s.reg[2]); tab[1][x] = table_b(v->s.reg[4]); }
+    int hsa, hsb;
+    line_hscroll(v, line, &hsa, &hsb);
+    scroll[0] = (uint16_t)hsa; scroll[1] = (uint16_t)hsb;
+    if (!(v->s.reg[11] & 4)) { scroll[2] = v->s.vsram[0]; scroll[3] = v->s.vsram[1]; }
+    else if (carry) { scroll[2] = carry[0]; scroll[3] = carry[1]; }
+    else { scroll[2] = v->s.vsram[38]; scroll[3] = v->s.vsram[39]; }
+    fetch_latches(v, vlat, scroll + 2, 0);
+    pixel_vscroll((const uint16_t (*)[2])vlat, scroll, mdrt_vdp_width(v), vs);
+}
+
 /* one line of the active area into o; each pixel's colour (palette << 4 | index, 0 the backdrop)
- * into idx too when it is given */
-static void draw_line(const mdrt_vdp *v, int line, uint16_t *o, uint8_t *idx)
+ * into idx too when it is given. tab, scroll and vs, when given, are the line's latch
+ * (line_latch); otherwise taken from the state as it stands. */
+static void draw_line(const mdrt_vdp *v, int line, uint16_t *o, uint8_t *idx, uint32_t (*tab)[320], const uint16_t *scroll,
+                      uint16_t (*vs)[320])
 {
     int width = mdrt_vdp_width(v);
     uint16_t back = v->s.cram[v->s.reg[7] & 0x3F];
@@ -119,19 +193,21 @@ static void draw_line(const mdrt_vdp *v, int line, uint16_t *o, uint8_t *idx)
         if (idx) memset(idx, 0, (size_t)width);
         return;
     }
-    uint32_t ta = (uint32_t)(v->s.reg[2] & 0x38) << 10, tb = (uint32_t)(v->s.reg[4] & 7) << 13;
+    uint32_t own[2][320];
+    uint16_t own_scroll[4], own_vlat[42][2], own_vs[2][320];
+    if (!tab) {
+        line_latch(v, line, own, own_scroll, NULL, own_vlat, own_vs);
+        tab = own;
+        scroll = own_scroll;
+        vs = own_vs;
+    }
     uint32_t tw = width == 320 ? (uint32_t)(v->s.reg[3] & 0x3C) << 10 : (uint32_t)(v->s.reg[3] & 0x3E) << 10;
-    uint32_t hs = (uint32_t)(v->s.reg[13] & 0x3F) << 10;
     int wcells = width == 320 ? 64 : 32;
     struct layer a, b, s;
-    int hl = 0;                                           /* R11 bits 1-0: per cell (2) or line (3) */
-    if ((v->s.reg[11] & 3) == 2) hl = line & ~7;
-    else if ((v->s.reg[11] & 3) == 3) hl = line;
-    int hsa = vword(v, hs + (uint32_t)(hl << 2)) & 0x3FF, hsb = vword(v, hs + (uint32_t)(hl << 2) + 2) & 0x3FF;
     int w0, w1;
     window_span(v, line, width, &w0, &w1);
-    scroll_plane(v, line, tb, hsb, 1, width, 0, &b);
-    scroll_plane(v, line, ta, hsa, 0, width, (w0 == 0 && w1 > 0 && w1 < width) ? w1 : 0, &a);
+    scroll_plane(v, line, tab[1], scroll[1], vs[1], width, 0, &b);
+    scroll_plane(v, line, tab[0], scroll[0], vs[0], width, (w0 == 0 && w1 > 0 && w1 < width) ? w1 : 0, &a);
     for (int x = w0; x < w1; x++) {
         uint16_t e = vword(v, tw + (uint32_t)(((line >> 3) * wcells + (x >> 3)) << 1));
         int c = tile_pixel(v, e, x & 7, line & 7);
@@ -160,7 +236,7 @@ void mdrt_vdp_render_lines(const mdrt_vdp *v, uint16_t *out, int pitch, int from
     int height = mdrt_vdp_height(v);
     if (from < 0) from = 0;
     if (to > height) to = height;
-    for (int line = from; line < to; line++) draw_line(v, line, out + line * pitch, NULL);
+    for (int line = from; line < to; line++) draw_line(v, line, out + line * pitch, NULL, NULL, NULL, NULL);
 }
 
 /* ---- the beam: a frame drawn a line at a time ------------------------------------------------ */
@@ -181,6 +257,44 @@ static void blank(mdrt_vdp_beam *b, int line, int from, int to)
     for (int x = from; x < to; x++) { o[x] = back; b->idx[x] = 0; }
 }
 
+/* H40: the first pixel of plane A (plane 0) or B (1) whose tiles are fetched after a write offset
+ * master clocks into the line, with fine horizontal scroll `fine` (the width when none is): the
+ * fetches as fetch_at gives them */
+static int fetched_from(uint32_t offset, int plane, int fine, int width)
+{
+    if (offset <= fetch_at(plane)) return 0;
+    for (int k = 1; k <= 20; k++)
+        if (offset <= fetch_at(2 * k + plane)) return 16 * (k - 1) + fine;
+    return width;
+}
+
+/* the line's latch from the state as it stands, the vertical latches carried from the line before
+ * when the beam fetched it */
+static void beam_latch(mdrt_vdp_beam *b, int line)
+{
+    const uint16_t *carry = line > 0 && b->vlat_line == line - 1 ? b->vlat[41] : NULL;
+    line_latch(b->v, line, b->tab, b->scroll, carry, b->vlat, b->vs);
+    b->vlat_line = line;
+    b->latched = 1;
+}
+
+static void draw_beam_line(mdrt_vdp_beam *b, int line)
+{
+    if (!b->latched) beam_latch(b, line);
+    draw_line(b->v, line, b->out + line * b->pitch, b->idx, b->tab, b->scroll, b->vs);
+}
+
+/* the last line drawn again from x0 on, the pixels before it kept */
+static void draw_beam_from(mdrt_vdp_beam *b, int line, int x0)
+{
+    uint16_t o[320];
+    uint8_t idx[320];
+    int width = mdrt_vdp_width(b->v);
+    draw_line(b->v, line, o, idx, b->tab, b->scroll, b->vs);
+    memcpy(b->out + line * b->pitch + x0, o + x0, (size_t)(width - x0) * sizeof *o);
+    memcpy(b->idx + x0, idx + x0, (size_t)(width - x0));
+}
+
 /* a write in the line last drawn, at b->now: the oracle's rules (docs/HARDWARE.md, 2026-10-16) */
 static void beam_hook(void *user, int what, unsigned changed)
 {
@@ -192,17 +306,44 @@ static void beam_hook(void *user, int what, unsigned changed)
     if (b->now < start || b->now - start >= MDRT_LINE_MCLKS_VDP) return;
     uint32_t offset = b->now - start;
     int disp = v->s.reg[1] & 0x40, width = mdrt_vdp_width(v);
+    if (what >= 128 || (what == 11 && (changed & 4))) {   /* VSRAM, the vertical scroll mode: the latches from the fetch after */
+        if (!b->latched) beam_latch(b, line);             /* (a state loaded within the line: the state as it stands) */
+        int from = 0;
+        if (width == 320) while (from < 42 && offset > fetch_at(from)) from++;
+        else if (offset > HBLANK_MCLKS) from = 42;
+        if (from == 42) return;
+        uint16_t vs[2][320];
+        fetch_latches(v, b->vlat, b->scroll + 2, from);
+        pixel_vscroll((const uint16_t (*)[2])b->vlat, b->scroll, width, vs);
+        int moved = width;
+        for (int x = 0; x < width && moved == width; x++) if (vs[0][x] != b->vs[0][x] || vs[1][x] != b->vs[1][x]) moved = x;
+        memcpy(b->vs, vs, sizeof vs);
+        if (moved < width && disp) draw_beam_from(b, line, moved);
+        return;
+    }
     if (what >= 64) {                                     /* CRAM: recoloured */
         if (offset <= HBLANK_MCLKS && (disp || what - 64 == (v->s.reg[7] & 0x3F))) recolour(b, line);
     } else if (what == 7) {                               /* the backdrop: recoloured */
         if ((changed & 0x3F) && offset <= HBLANK_MCLKS) recolour(b, line);
-    } else if (what >= 2 && what <= 4) {                  /* a name table: drawn again */
-        if (disp && offset <= HBLANK_MCLKS) draw_line(v, line, b->out + line * b->pitch, b->idx);
+    } else if (what == 2 || what == 4) {                  /* plane A / B's name table: from the column fetched after */
+        int plane = what == 4;
+        if (!b->latched) {                                /* (a state loaded within the line: the latch as it stands, the old table) */
+            beam_latch(b, line);
+            uint32_t old = plane ? table_b((uint8_t)(v->s.reg[4] ^ changed)) : table_a((uint8_t)(v->s.reg[2] ^ changed));
+            for (int x = 0; x < 320; x++) b->tab[plane][x] = old;
+        }
+        uint32_t t = plane ? table_b(v->s.reg[4]) : table_a(v->s.reg[2]);
+        int x0 = width == 320 ? fetched_from(offset, plane, b->scroll[plane] & 15, width) : offset <= HBLANK_MCLKS ? 0 : width;
+        int moved = width;
+        for (int x = x0; x < width; x++) if (b->tab[plane][x] != t) { if (moved == width) moved = x; b->tab[plane][x] = t; }
+        if (moved < width && disp) draw_beam_from(b, line, moved);
+    } else if (what == 3) {                               /* the window's name table: drawn again */
+        if (disp && offset <= HBLANK_MCLKS) draw_beam_line(b, line);
     } else if (what == 1 && (changed & 0x40)) {           /* the display on or off */
-        if (offset <= HBLANK_MCLKS) { draw_line(v, line, b->out + line * b->pitch, b->idx); return; }
+        if (offset <= HBLANK_MCLKS) { draw_beam_line(b, line); return; }
         int px = (int)(offset - HBLANK_MCLKS) / ((v->s.reg[12] & 1) ? 8 : 10) + 16;
         if (px >= width) return;
-        if (disp) { draw_line(v, line, b->out + line * b->pitch, b->idx); blank(b, line, 0, px); }
+        if (disp) { draw_beam_line(b, line); blank(b, line, 0, px); }
         else blank(b, line, px, width);
     }
 }
@@ -215,6 +356,8 @@ void mdrt_vdp_beam_start(mdrt_vdp_beam *b, mdrt_vdp *v, uint16_t *out, int pitch
     b->drawn = 0;
     b->now = 0;
     b->quiet = 0;
+    b->latched = 0;
+    b->vlat_line = -1;
     memset(b->idx, 0, sizeof b->idx);
     mdrt_vdp_set_write_hook(v, beam_hook, b);
 }
@@ -222,7 +365,8 @@ void mdrt_vdp_beam_start(mdrt_vdp_beam *b, mdrt_vdp *v, uint16_t *out, int pitch
 void mdrt_vdp_beam_line(mdrt_vdp_beam *b)
 {
     if (b->drawn >= mdrt_vdp_height(b->v)) return;
-    if (!b->quiet) draw_line(b->v, b->drawn, b->out + b->drawn * b->pitch, b->idx);
+    beam_latch(b, b->drawn);
+    if (!b->quiet) draw_beam_line(b, b->drawn);
     b->drawn++;
 }
 
