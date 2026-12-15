@@ -160,16 +160,20 @@ drawn whole at the handshake. Three ways to move it, for what the 68k code did:
 
 | The 68k code | The port |
 |---|---|
-| ran code in the H-interrupt handler | `mdrt_set_hint(m, fn, user)`: `fn` runs at the start of each line the counter (register 10) picks, while register 0 enables it, whether or not the client moves the clock (the handshake draws the rest of the frame and calls it on the way) |
+| ran code in the H-interrupt handler | `mdrt_set_hint(m, fn, user)`: `fn` runs at the start of each line the counter (register 10) picks, while register 0 enables it, whether or not the client moves the clock (the handshake draws the rest of the frame and calls it on the way); one that came while register 0 or the 68k's mask held it runs when both let it |
+| raised or lowered the interrupt mask (`move #$2700,sr`, `rte`) | `mdrt_set_hint_masked(m, masked)`: level 4 masked or not; an H-interrupt held by it runs as it drops |
 | polled the HV counter for line n, then wrote | `mdrt_wait_line(m, n)`, then the writes (nonzero: line n is past for this frame) |
 | wrote the VDP while the beam ran, without waiting | `mdrt_charge(m, cycles)` as it runs: 68k cycles, 7 master clocks each (nonzero: the frame's end is reached, the vertical blank is due) |
 
 `mdrt_run_until(m, mclk)` moves it to a time. The default HV counter shows the beam at the
 position. The rules are the oracle's (`HARDWARE.md`, 2026-10-16): a line is drawn at the start of
 its period, which begins with its horizontal blank, so a write there (the first 860 master clocks)
-to the backdrop, CRAM, a name table or the display bit still changes that line; anything else shows
-from the next. The H-interrupt handler is called at its line's start: a handler that does work
-before it writes should charge those cycles first, or its writes count as made in the blank.
+to the backdrop, CRAM, the window's name table or the display bit still changes that line; a write
+to plane A or B's name table changes it from the first 2-cell column the VDP fetches after it
+(H40, BlastEm's slots), and so does a write to VSRAM or register 11's vertical scroll mode, through
+the VDP's vertical scroll latches; anything else shows from the next. The H-interrupt handler is
+called at its line's start: a handler that does work before it writes should charge those cycles
+first, or its writes count as made in the blank.
 
 Sound times are the client's own (`mdrt_ym_write(m, at, ...)`); they need not follow the clock. A
 client whose game writes the VDP only in the vertical blank can move no clock at all and keep a

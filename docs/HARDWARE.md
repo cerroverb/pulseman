@@ -103,3 +103,30 @@ chips start in a state the trace does not hold).
 - 2026-10-16, the YM3438 model (`fm_model`): Nuked-OPN2's YM3438 mode and ymfm's `ym3438` leave
   out the YM2612's DAC ladder; the idle output sits at 0 instead of 432 (`fm_unit`). No vector:
   the oracle was recorded with the YM2612.
+- 2026-12-15, BlastEm (libretro, ec73825) during the display, from its VDP (`vdp.c` `vdp_h40`)
+  and a game's H-interrupt handlers logged in it: the line's period begins at slot 165, the line
+  change, where the H-interrupt comes; slot 249 is 668 master clocks later and slot s of 0-164
+  780 + 16 s. The VDP fetches the planes' 2-cell columns during the line: column 0 (the one partly
+  shown at the left) at slots 249 (plane A) and 253 (B), column k (1-20, shown from x = 16 (k - 1)
+  plus the plane's fine horizontal scroll) at slots 8k - 7 and 8k - 3, each with the name table
+  register as it is then. So a write to register 2 or 4 changes the line from the first column
+  fetched after it (`mdrt_vdp_beam`; `clock_test`); in H32 the first 860 master clocks still
+  change all of it. The planes' scroll is taken before the handler runs: the whole-screen
+  vertical scroll at slot 165, the horizontal at slot 244; a line drawn again after a table
+  change keeps them.
+- 2026-12-15, the vertical scroll latches, the same BlastEm (`read_map_scroll`, the latches logged
+  for each column fetch): one a plane. In whole-screen mode they take VSRAM words 0 and 1 at slot
+  165 and keep them through the line. In 2-cell mode (register 11 bit 2) each column k fetch sets
+  its plane's latch to VSRAM word 2 (k - 1) (+ 1 for B) as it is then; column 0's plane A fetch
+  ANDs the two latches into both in H40 (a 40-word VSRAM) and clears them in H32, so the partly
+  shown column takes what the previous line's last column left. Register 11 turned to whole-screen
+  mode during a line leaves the latches as the last column fetch set them until the next line's
+  slot 165. So a VSRAM or register 11 write changes the columns fetched after it
+  (`mdrt_vdp_beam`; `clock_test`). Alien Soldier's water line (stage 16, line 199) turns 2-cell
+  mode off at slot 142 and changes plane B's table at slot 151.
+- 2026-12-15, the H-interrupt pending (BlastEm `FLAG2_HINT_PENDING`): set when the counter runs
+  out whether or not register 0 enables the interrupt, and cleared only when the 68k takes it. The
+  counter also counts the change into the first blank line (224). A game that runs register 10 at
+  0 with the interrupt off leaves one pending; enabling it later, in its vertical blank handler,
+  brings it as that handler's mask drops (Alien Soldier, the first frame of a stage). The runtime
+  keeps the flag and holds it while the client's 68k masks level 4 (`mdrt_set_hint_masked`).

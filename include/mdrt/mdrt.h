@@ -184,9 +184,16 @@ int mdrt_wait_line(mdrt *m, int line);
 /* the client's H-interrupt code (its handler, ported): called at the start of the line it comes on,
  * with mdrt_now there, when register 0 enables it (the counter as the oracle runs it: reloaded
  * from register 10 on the last line of the vertical blank and when it runs out, counted down on
- * each line of the display) */
+ * each line of the display and as the first blank line begins). As on the VDP the interrupt stays
+ * pending until taken: one that comes while register 0 holds it off, or while the client's 68k
+ * masks it (mdrt_set_hint_masked), is called when both let it, at the next move of the clock or as
+ * the mask drops. */
 typedef void (*mdrt_hint_fn)(void *user);
 void mdrt_set_hint(mdrt *m, mdrt_hint_fn fn, void *user);
+/* the client's 68k masks level 4 (its status register's mask 4 or more) or not; unmasked, a
+ * pending H-interrupt that register 0 enables is called now. Not kept in states: the client sets
+ * it again after a load. */
+void mdrt_set_hint_masked(mdrt *m, int masked);
 /* inside the H-interrupt handler, for a client that runs it without moving the clock: its VDP
  * writes from here on are taken as `mclk` master clocks after the interrupt (the line's start),
  * so a write past the horizontal blank goes to the next line as on the console */

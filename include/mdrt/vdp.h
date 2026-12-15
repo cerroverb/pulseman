@@ -24,7 +24,8 @@ typedef uint8_t (*mdrt_read8_fn)(void *user, uint32_t addr);
 /* the HV counter word (V counter high byte, H counter low byte) at the moment of the read */
 typedef uint16_t (*mdrt_hv_fn)(void *user);
 /* after a write that can change a line being drawn: a register (what 0-23; changed: the bits that
- * changed) or a CRAM colour (what 64 + the colour; changed nonzero when its value changed) */
+ * changed), a CRAM colour (what 64 + the colour; changed nonzero when its value changed) or a
+ * VSRAM word (what 128 + the word; changed as for CRAM) */
 typedef void (*mdrt_vdp_write_fn)(void *user, int what, unsigned changed);
 /* after each port access (a recorder): what it was, as the .vdptrace's tags, and its value (HV8:
  * the address's low byte << 8 | the value) */
@@ -107,9 +108,14 @@ void mdrt_vdp_render_lines(const mdrt_vdp *v, uint16_t *out, int pitch, int from
  * way the oracle draws: the owner (the composition's clock, a trace's replay) sets `now` (master
  * clocks since the frame began) before each write and draws the lines it has passed. A write in
  * the horizontal blank at a line's start (its first 860 master clocks) still changes that line, as
- * on the oracle: the backdrop register and CRAM recolour it, the name table registers and turning
- * the display on or off draw it again (later in the line the display bit blanks the rest of it, or
- * draws the rest). Everything else shows from the next line. The beam is the VDP's write hook
+ * on the oracle: the backdrop register and CRAM recolour it, the window's name table register and
+ * turning the display on or off draw it again (later in the line the display bit blanks the rest
+ * of it, or draws the rest). Plane A and B's name table registers change the line from the first
+ * 2-cell column the VDP fetches after the write (in H40; in H32 the first 860 master clocks change
+ * all of it). The vertical scroll follows the VDP's two latches (one a plane): set from VSRAM words
+ * 0 and 1 at each line's start in whole-screen mode, and from each 2-cell column's words as the
+ * VDP fetches the column in 2-cell mode (R11 bit 2), so a VSRAM or R11 write changes the columns
+ * fetched after it. Everything else shows from the next line. The beam is the VDP's write hook
  * while it is started. */
 typedef struct mdrt_vdp_beam {
     mdrt_vdp *v;
@@ -119,6 +125,14 @@ typedef struct mdrt_vdp_beam {
     uint32_t now;               /* master clocks since the frame began */
     uint8_t idx[320];           /* the last line drawn: each pixel's colour (0 the backdrop) */
     int quiet;                  /* the lines counted, not drawn (a frame played again: mdrt_set_quiet) */
+    uint32_t tab[2][320];       /* the last line drawn: plane A and B's name table for each pixel */
+    uint16_t scroll[4];         /* and its scroll as the VDP took it: A and B's horizontal, then the
+                                 * vertical latches (A, B) at the line's start */
+    int latched;                /* tab and scroll hold that line's (not after a state loaded) */
+    uint16_t vlat[42][2];       /* the vertical latches (A, B) after each of the line's column
+                                 * fetches: column 0's A and B, then columns 1-20's */
+    int vlat_line;              /* the line vlat is for (-1: none) */
+    uint16_t vs[2][320];        /* each pixel's vertical scroll, plane A then B */
 } mdrt_vdp_beam;
 void mdrt_vdp_beam_start(mdrt_vdp_beam *b, mdrt_vdp *v, uint16_t *out, int pitch);   /* a new frame */
 void mdrt_vdp_beam_line(mdrt_vdp_beam *b);              /* draw the next line */

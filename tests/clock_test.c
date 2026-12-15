@@ -66,10 +66,103 @@ static void hints(int move)
     mdrt_free(m);
 }
 
+/* the H-interrupt held: with register 10 at 0 and the interrupt off, the counter runs out on each
+ * line and the interrupt stays pending; the 68k's mask holds it once register 0 enables it, and it
+ * comes as the mask drops, once */
+static void held(void)
+{
+    mdrt *m = console();
+    mdrt_vdp *v = mdrt_get_vdp(m);
+    mdrt_set_hint(m, hint, m);
+    mdrt_vdp_ctrl16(v, 0x8A00);
+    mdrt_vdp_ctrl16(v, 0x8004);                           /* the H-interrupt off */
+    mdrt_wait_vblank(m);
+    mdrt_vblank_end(m);
+    bands = 0;
+    mdrt_wait_vblank(m);
+    CHECK_EQ(bands, 0);
+    mdrt_set_hint_masked(m, 1);
+    mdrt_vdp_ctrl16(v, 0x8014);                           /* on, in the vertical blank, the mask up */
+    mdrt_charge(m, 100);
+    CHECK_EQ(bands, 0);
+    mdrt_set_hint_masked(m, 0);
+    printf("  the H-interrupt held by register 0 and the mask: %d taken as the mask drops\n", bands);
+    CHECK_EQ(bands, 1);
+    mdrt_vdp_ctrl16(v, 0x8004);
+    mdrt_charge(m, 100);
+    CHECK_EQ(bands, 1);
+    mdrt_free(m);
+}
+
+/* plane A's name table changed late in line 100 (3,000 master clocks in): the 2-cell columns the
+ * VDP fetches after it, from x = 288, show the new table; the line after it all of them. The
+ * tables: tile 1 (colour 1 throughout) in palette 0 at $C000, in palette 1 at $E000 (colour 17). */
+static void cut(void)
+{
+    mdrt *m = console();
+    mdrt_vdp *v = mdrt_get_vdp(m);
+    mdrt_vdp_ctrl16(v, 0x8405);                           /* plane B at $A000: tile 0, transparent */
+    mdrt_vdp_ctrl32(v, 0x40200000);                       /* tile 1 */
+    for (int i = 0; i < 16; i++) mdrt_vdp_data16(v, 0x1111);
+    mdrt_vdp_ctrl32(v, 0x40000003);                       /* $C000 */
+    for (int i = 0; i < 2048; i++) mdrt_vdp_data16(v, 0x0001);
+    mdrt_vdp_ctrl32(v, 0x60000003);                       /* $E000 */
+    for (int i = 0; i < 2048; i++) mdrt_vdp_data16(v, 0x2001);
+    mdrt_wait_vblank(m);
+    mdrt_vblank_end(m);
+    mdrt_run_until(m, (38 + 100) * 3420 + 3000);
+    mdrt_vdp_ctrl16(v, 0x8238);
+    mdrt_wait_vblank(m);
+    int good = 0;
+    for (int y = 0; y < 224; y++)
+        for (int x = 0; x < 320; x++) {
+            uint16_t c = shown[y * 320 + x];
+            int n = (c >> 1 & 7) | (c >> 5 & 7) << 3, want = y < 100 || (y == 100 && x < 288) ? 1 : 17;
+            good += n == want;
+        }
+    printf("  plane A's name table changed in line 100: %d of %d pixels as expected\n", good, 224 * 320);
+    CHECK_EQ(good, 224 * 320);
+    mdrt_free(m);
+}
+
+/* 2-cell vertical scroll: a VSRAM word written in line 100 at 3000 master clocks, after the VDP
+ * fetched column 18 (2972) and before column 19 (3100), moves column 19 (x 288-303) from that
+ * line on */
+static void column_scroll(void)
+{
+    mdrt *m = console();
+    mdrt_vdp *v = mdrt_get_vdp(m);
+    mdrt_vdp_ctrl16(v, 0x8405);                           /* plane B at $A000: tile 0, transparent */
+    mdrt_vdp_ctrl16(v, 0x8B04);                           /* vertical scroll per 2-cell column */
+    mdrt_vdp_ctrl32(v, 0x40200000);                       /* tile 1 */
+    for (int i = 0; i < 16; i++) mdrt_vdp_data16(v, 0x1111);
+    mdrt_vdp_ctrl32(v, 0x40000003);                       /* plane A at $C000: row 0 colour 1, the rest 17 */
+    for (int i = 0; i < 2048; i++) mdrt_vdp_data16(v, i < 64 ? 0x0001 : 0x2001);
+    mdrt_wait_vblank(m);
+    mdrt_vblank_end(m);
+    mdrt_run_until(m, (38 + 100) * 3420 + 3000);
+    mdrt_vdp_ctrl32(v, 0x40480010);                       /* VSRAM word 36: column 19, plane A */
+    mdrt_vdp_data16(v, 156);                              /* line 100 shows the plane's line 0 */
+    mdrt_wait_vblank(m);
+    int good = 0;
+    for (int y = 0; y < 224; y++)
+        for (int x = 0; x < 320; x++) {
+            uint16_t c = shown[y * 320 + x];
+            int n = (c >> 1 & 7) | (c >> 5 & 7) << 3, want = y < 8 || (y >= 100 && y < 108 && x >= 288 && x < 304) ? 1 : 17;
+            good += n == want;
+        }
+    printf("  a column's vertical scroll changed in line 100: %d of %d pixels as expected\n", good, 224 * 320);
+    CHECK_EQ(good, 224 * 320);
+    mdrt_free(m);
+}
+
 int main(void)
 {
     hints(0);
     hints(1);
+    held();
+    cut();
+    column_scroll();
 
     /* the clock, mdrt_wait_line, mdrt_charge and the HV counter */
     mdrt *m = console();

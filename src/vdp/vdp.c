@@ -60,7 +60,12 @@ static void bus_write(mdrt_vdp *v, uint16_t w)
         break;
     }
     case 0x05:                                            /* VSRAM: 40 words of 11 bits; past them ignored */
-        if ((v->addr & 0x7E) < 0x50) v->s.vsram[(v->addr & 0x7E) >> 1] = w & 0x07FF;
+        if ((v->addr & 0x7E) < 0x50) {
+            int i = (v->addr & 0x7E) >> 1;
+            unsigned changed = v->s.vsram[i] ^ (w & 0x07FF);
+            v->s.vsram[i] = w & 0x07FF;
+            if (v->write_hook) v->write_hook(v->write_user, 128 + i, changed);
+        }
         break;
     }
     v->addr = (uint16_t)(v->addr + v->s.reg[15]);
